@@ -11,6 +11,11 @@ namespace Illusion.Rendering.PRTGI
 {
     internal static class PRTExistingShadowMaps
     {
+        // Reused for every light that is looked up among URP's kept shadow maps.
+        static readonly Matrix4x4[] s_KeptWorldToShadow = new Matrix4x4[PRTKeptShadowMaps.MostMapsPerLight];
+        static readonly Matrix4x4[] s_KeptProjection = new Matrix4x4[PRTKeptShadowMaps.MostMapsPerLight];
+        static readonly RectInt[] s_KeptSquares = new RectInt[PRTKeptShadowMaps.MostMapsPerLight];
+
         internal static void Append(PRTWorldLightSnapshot light, PRTRelightLightingSnapshot current, ContextContainer frameData,
             RenderGraph graph, bool fragmentBias, List<PRTShadowFaceGpu> output)
         {
@@ -29,7 +34,11 @@ namespace Illusion.Rendering.PRTGI
             for (int i = 0; i < lightData.visibleLights.Length; i++)
                 if (lightData.visibleLights[i].light == light.Source) { visibleIndex = i; break; }
             
-            if (visibleIndex < 0) return;
+            if (visibleIndex < 0)
+            {
+                AppendKeptAdditionalLight(light, frameData, graph, fragmentBias, output);
+                return;
+            }
             if (visibleIndex == lightData.mainLightIndex && resources.mainShadowsTexture.IsValid())
             {
                 var pass = UniversalRenderingUtility.GetMainLightShadowCasterPass(camera, shadowData);
@@ -84,6 +93,44 @@ namespace Illusion.Rendering.PRTGI
                     }
                     output.Add(face);
                 }
+            }
+        }
+
+        // For a spot or point light the camera doesn't see this frame: it is behind a wall or behind the camera, so
+        // URP drew no shadow map for it. Its light still reaches surfels, and without a map it would reach them
+        // through walls. A URP that keeps shadow maps from earlier frames may still hold this light's.
+        private static void AppendKeptAdditionalLight(PRTWorldLightSnapshot light, ContextContainer frameData,
+            RenderGraph graph, bool fragmentBias, List<PRTShadowFaceGpu> output)
+        {
+            LightType type = light.Source.type;
+            if (type != LightType.Spot && type != LightType.Point) return;
+            if (light.Source.shadows == LightShadows.None || light.Source.shadowStrength <= 0) return;
+
+            var resources = frameData.Get<UniversalResourceData>();
+            if (!resources.additionalShadowsTexture.IsValid()) return;
+            var pass = UniversalRenderingUtility.GetAdditionalLightsShadowCasterPass(
+                frameData.Get<UniversalCameraData>(), frameData.Get<UniversalShadowData>());
+            if (pass == null || pass.IsEmptyShadowmap) return;
+
+            int count = PRTKeptShadowMaps.Get(frameData, light.Source, s_KeptWorldToShadow, s_KeptProjection, s_KeptSquares);
+            int expected = light.Gpu.PositionType.w == 1 ? 6 : 1;
+            if (count != expected) return;
+
+            var desc = graph.GetTextureDesc(resources.additionalShadowsTexture);
+            for (int i = 0; i < count; i++)
+            {
+                RectInt square = s_KeptSquares[i];
+                var face = new PRTShadowFaceGpu
+                {
+                    WorldToShadow = s_KeptWorldToShadow[i],
+                    // Half a texel in from the square's edge, like Face() below.
+                    AtlasRect = new Vector4((square.xMin + 0.5f) / desc.width, (square.yMin + 0.5f) / desc.height,
+                        (square.xMax - 0.5f) / desc.width, (square.yMax - 0.5f) / desc.height),
+                    Sphere = new Vector4(0, 0, 0, -1), Source = PRTShadowFaceSource.AdditionalLight, Face = (uint)i
+                };
+                if (fragmentBias)
+                    face.ReceiverBias = ShadowReceiverData.GetBias(light.Source, s_KeptProjection[i], square.width, true);
+                output.Add(face);
             }
         }
 
